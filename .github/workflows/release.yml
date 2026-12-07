@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Upstream tag to build (default: latest stable release)
+        description: "Upstream tag to build; empty means the latest stable release"
         required: false
 
 permissions:
