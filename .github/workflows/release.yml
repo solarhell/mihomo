@@ -1,0 +1,102 @@
+name: Patched release
+
+# Rebuilds each upstream stable release of MetaCubeX/mihomo with the patches
+# in patches/, and publishes it as <upstream tag>-sh.<PATCH_REV>. A patch
+# that no longer applies, or a failing test, publishes nothing: machines
+# keep the previous release.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream tag to build (default: latest stable release)
+        required: false
+
+permissions:
+  contents: write
+
+env:
+  # Bump when patches/ changes, so the same upstream tag is rebuilt.
+  PATCH_REV: "1"
+  UPSTREAM: MetaCubeX/mihomo
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Decide what to build
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          up="${INPUT_TAG:-$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)}"
+          case "$up" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "unexpected upstream tag: $up" >&2; exit 1 ;; esac
+          tag="$up-sh.$PATCH_REV"
+          echo "upstream=$up" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "$tag already released"
+          fi
+
+      - name: Check out patches
+        if: steps.plan.outputs.skip != 'true'
+        uses: actions/checkout@v6
+        with:
+          path: patched
+
+      - name: Check out upstream release
+        if: steps.plan.outputs.skip != 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.plan.outputs.upstream }}
+          path: src
+
+      - name: Apply patches
+        if: steps.plan.outputs.skip != 'true'
+        working-directory: src
+        run: |
+          git -c user.name=ci -c user.email=ci@localhost am --3way ../patched/patches/*.patch
+
+      - uses: actions/setup-go@v6
+        if: steps.plan.outputs.skip != 'true'
+        with:
+          go-version: "1.26"
+          cache-dependency-path: src/go.sum
+
+      - name: Test
+        if: steps.plan.outputs.skip != 'true'
+        working-directory: src
+        run: go test -race ./adapter/outboundgroup/
+
+      - name: Build
+        if: steps.plan.outputs.skip != 'true'
+        working-directory: src
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          mkdir -p ../dist
+          built="$(date -u)"
+          for t in darwin/arm64 linux/amd64; do
+            os="${t%/*}"; arch="${t#*/}"
+            out="../dist/mihomo-$os-$arch-$TAG"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" GOAMD64=v1 go build -tags with_gvisor -trimpath \
+              -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=$TAG' -X 'github.com/metacubex/mihomo/constant.BuildTime=$built' -w -s -buildid=" \
+              -o "$out" .
+            gzip -9 "$out"
+          done
+          cd ../dist && sha256sum * > sha256sums.txt && cat sha256sums.txt
+
+      - name: Publish
+        if: steps.plan.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          UP: ${{ steps.plan.outputs.upstream }}
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes "Upstream [$UP](https://github.com/$UPSTREAM/releases/tag/$UP) with the patches in [patches/](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/patches)."

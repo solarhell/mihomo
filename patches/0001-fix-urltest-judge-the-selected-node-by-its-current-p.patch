@@ -1,0 +1,170 @@
+From d1b9f223362086a9d01081bafc16087633e658e9 Mon Sep 17 00:00:00 2001
+From: solarhell <songjiaxin2008@gmail.com>
+Date: Mon, 7 Dec 2026 15:48:44 +0800
+Subject: [PATCH] fix(urltest): judge the selected node by its current provider
+ object
+
+A provider update replaces its proxies with new objects of the same
+names, and from then on only those are health checked. fast() matched
+the selected node by name but kept the old object, whose last delay
+stays good forever, so a node that died after an update was never left
+while others were alive.
+
+fast() also skipped the first proxy when checking that the selected
+node still exists, dropping it even within tolerance.
+---
+ adapter/outboundgroup/urltest.go      |  15 ++--
+ adapter/outboundgroup/urltest_test.go | 103 ++++++++++++++++++++++++++
+ 2 files changed, 113 insertions(+), 5 deletions(-)
+ create mode 100644 adapter/outboundgroup/urltest_test.go
+
+diff --git a/adapter/outboundgroup/urltest.go b/adapter/outboundgroup/urltest.go
+index 64e4def0..4a8d140a 100644
+--- a/adapter/outboundgroup/urltest.go
++++ b/adapter/outboundgroup/urltest.go
+@@ -117,14 +117,17 @@ func (u *URLTest) fast(touch bool) C.Proxy {
+ 
+ 		fast := proxies[0]
+ 		minDelay := fast.LastDelayForTestUrl(u.testUrl)
+-		fastNotExist := true
++		// current is the group's node as the providers have it now: an update
++		// replaces a provider's proxies with new objects of the same names, and
++		// only those are health checked from then on.
++		var current C.Proxy
+ 
+-		for _, proxy := range proxies[1:] {
++		for i, proxy := range proxies {
+ 			if u.fastNode != nil && proxy.Name() == u.fastNode.Name() {
+-				fastNotExist = false
++				current = proxy
+ 			}
+ 
+-			if !proxy.AliveForTestUrl(u.testUrl) {
++			if i == 0 || !proxy.AliveForTestUrl(u.testUrl) {
+ 				continue
+ 			}
+ 
+@@ -136,8 +139,10 @@ func (u *URLTest) fast(touch bool) C.Proxy {
+ 
+ 		}
+ 		// tolerance
+-		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.fastNode.LastDelayForTestUrl(u.testUrl) > fast.LastDelayForTestUrl(u.testUrl)+u.tolerance {
++		if current == nil || !current.AliveForTestUrl(u.testUrl) || current.LastDelayForTestUrl(u.testUrl) > fast.LastDelayForTestUrl(u.testUrl)+u.tolerance {
+ 			u.fastNode = fast
++		} else {
++			u.fastNode = current
+ 		}
+ 		return u.fastNode, nil
+ 	})
+diff --git a/adapter/outboundgroup/urltest_test.go b/adapter/outboundgroup/urltest_test.go
+new file mode 100644
+index 00000000..09940904
+--- /dev/null
++++ b/adapter/outboundgroup/urltest_test.go
+@@ -0,0 +1,103 @@
++package outboundgroup
++
++import (
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++
++	"github.com/stretchr/testify/require"
++)
++
++// testedProxy stands for a proxy whose last health check gave delay; zero
++// means it failed.
++type testedProxy struct {
++	C.Proxy
++	name  string
++	delay uint16
++}
++
++func (p *testedProxy) Name() string                { return p.name }
++func (p *testedProxy) AliveForTestUrl(string) bool { return p.delay > 0 }
++func (p *testedProxy) LastDelayForTestUrl(string) uint16 {
++	if p.delay == 0 {
++		return 0xffff
++	}
++	return p.delay
++}
++
++func tested(name string, delay uint16) *testedProxy {
++	return &testedProxy{Proxy: adapter.NewProxy(outbound.NewDirect()), name: name, delay: delay}
++}
++
++// refreshingProvider replaces its proxies, as a subscription update does:
++// new objects under the same names, the old ones no longer health checked.
++type refreshingProvider struct {
++	P.ProxyProvider
++	proxies []C.Proxy
++	version uint32
++}
++
++func (p *refreshingProvider) Name() string               { return "sub" }
++func (p *refreshingProvider) VehicleType() P.VehicleType { return P.HTTP }
++func (p *refreshingProvider) Proxies() []C.Proxy         { return p.proxies }
++func (p *refreshingProvider) Version() uint32            { return p.version }
++func (p *refreshingProvider) Touch()                     {}
++func (p *refreshingProvider) refresh(proxies ...C.Proxy) {
++	p.proxies = proxies
++	p.version++
++}
++
++func newTestURLTest(t *testing.T, pd P.ProxyProvider) *URLTest {
++	t.Helper()
++	u, err := NewURLTest(GroupCommonOption{Name: "auto", URL: testUrl}, URLTestOption{Tolerance: 50},
++		adapter.NewProxy(outbound.NewDirect()), []P.ProxyProvider{pd})
++	require.NoError(t, err)
++	return u
++}
++
++// After a subscription update the group must judge its node by the new
++// object's checks: the old one keeps its last good delay forever, so a node
++// that dies after the update would otherwise be kept while others are alive.
++func TestURLTestLeavesANodeThatDiedAfterAProviderUpdate(t *testing.T) {
++	pd := &refreshingProvider{}
++	pd.refresh(tested("tw", 80), tested("hk", 50))
++	u := newTestURLTest(t, pd)
++	require.Equal(t, "hk", u.fast(false).Name())
++
++	pd.refresh(tested("tw", 80), tested("hk", 0))
++	u.fastSingle.Reset()
++
++	require.Equal(t, "tw", u.fast(false).Name())
++}
++
++// Within tolerance the group keeps its node across an update, and keeps
++// the new object for it, not the one the provider dropped.
++func TestURLTestKeepsItsNodeAcrossAProviderUpdate(t *testing.T) {
++	pd := &refreshingProvider{}
++	pd.refresh(tested("tw", 80), tested("hk", 50))
++	u := newTestURLTest(t, pd)
++	require.Equal(t, "hk", u.fast(false).Name())
++
++	hk := tested("hk", 90)
++	pd.refresh(tested("tw", 60), hk)
++	u.fastSingle.Reset()
++
++	require.Same(t, C.Proxy(hk), u.fast(false))
++}
++
++// The node first in the list is as much a member as any other: being first
++// must not make the group drop it within tolerance.
++func TestURLTestKeepsTheFirstNodeWithinTolerance(t *testing.T) {
++	pd := &refreshingProvider{}
++	pd.refresh(tested("hk", 50), tested("tw", 80))
++	u := newTestURLTest(t, pd)
++	require.Equal(t, "hk", u.fast(false).Name())
++
++	pd.refresh(tested("hk", 70), tested("tw", 40))
++	u.fastSingle.Reset()
++
++	require.Equal(t, "hk", u.fast(false).Name())
++}
+-- 
+2.56.1
+
